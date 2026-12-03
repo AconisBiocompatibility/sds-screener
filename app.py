@@ -1498,6 +1498,7 @@ if run:
             )
 
             response = call_anthropic_with_retry(
+                client_api,
                 model="claude-sonnet-5-5",
                 max_tokens=16000,
                 system=system_prompt,
@@ -1536,6 +1537,7 @@ if run:
                     "Do not output Step 0A, a database freshness report, Markdown, or commentary."
                 )
                 retry_response = call_anthropic_with_retry(
+                    client_api,
                     model="claude-sonnet-5-5",
                     max_tokens=16000,
                     system=system_prompt,
