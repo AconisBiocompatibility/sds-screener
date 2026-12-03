@@ -353,6 +353,12 @@ def parse_date(s):
 
 
 def compute_alert_level(data):
+    # Documents identified by the AI as not being an SDS (product data sheet,
+    # technical data sheet...) must not be shown as "NONE" (green).
+    sds_id = str(data.get("sds_id", "")).strip().upper()
+    justification = str(data.get("alert_justification", "")).strip().upper()
+    if "NOT AN SDS" in sds_id or justification.startswith("NOT AN SDS"):
+        return "NOT AN SDS"
     all_text = " ".join(str(data.get(f,"")) for f in ANALYSIS_FIELDS)
     if "🔴" in all_text: return "CRITICAL"
     if "🟠" in all_text: return "MAJOR"
@@ -1361,22 +1367,63 @@ if not can_run and pdf_uploads is not None:
     if missing:
         st.info(f"Missing: {', '.join(missing)}")
 
+def _file_key(uploaded_file):
+    return f"{uploaded_file.name}|{getattr(uploaded_file, 'size', '')}"
+
+
+# ── Resume an interrupted batch ───────────────────────────────────────────────
+# If the previous run stopped (connection loss, page rerun...), the files
+# already analysed and the workbook are kept in the session, so the analysis
+# can continue with the remaining SDS only.
+resume = False
+_batch = st.session_state.get("batch")
+if _batch and not run:
+    _remaining = [k for k in _batch["keys"] if k not in _batch["done"]]
+    if _remaining:
+        st.warning(
+            f"⏸️ The previous analysis stopped after {len(_batch['done'])}/"
+            f"{len(_batch['keys'])} SDS. You can resume it: SDS already analysed "
+            "will not be processed again."
+        )
+        resume = st.button(
+            f"▶️ Resume analysis ({len(_remaining)} SDS remaining)",
+            type="primary", use_container_width=True, disabled=not api_key,
+        )
+
 # ── 5. Processing ─────────────────────────────────────────────────────────────
 results = []
 excel_bytes = None
 fname = None
-if run:
+if run or resume:
     # ── Batch access and sequential processing ───────────────────────────────
     # Streamlit provides the complete uploaded list. The loop below processes
     # exactly one PDF at a time and writes every outcome into the same workbook.
     is_unlimited = has_unlimited_batch_access(client_email)
-    files_to_process = list(pdf_uploads or [])
-    if not is_unlimited and len(files_to_process) > BETA_LIMIT:
-        st.warning(
-            f"⚠️ Beta version: analysis limited to **{BETA_LIMIT} SDS per session**. "
-            f"{len(files_to_process) - BETA_LIMIT} additional file(s) ignored."
-        )
-        files_to_process = files_to_process[:BETA_LIMIT]
+    if resume:
+        batch = st.session_state["batch"]
+        uploaded_by_key = {_file_key(f): f for f in (pdf_uploads or [])}
+        remaining_keys = [k for k in batch["keys"] if k not in batch["done"]]
+        missing_keys = [k for k in remaining_keys if k not in uploaded_by_key]
+        if missing_keys:
+            st.error(
+                "❌ Some remaining SDS are no longer in the upload area. Please upload the "
+                "same files again, then click Resume: "
+                + ", ".join(k.split("|")[0] for k in missing_keys[:10])
+            )
+            st.stop()
+        files_to_process = [uploaded_by_key[k] for k in remaining_keys]
+        results = list(batch["results"])
+    else:
+        files_to_process = list(pdf_uploads or [])
+        if not is_unlimited and len(files_to_process) > BETA_LIMIT:
+            st.warning(
+                f"⚠️ Beta version: analysis limited to **{BETA_LIMIT} SDS per session**. "
+                f"{len(files_to_process) - BETA_LIMIT} additional file(s) ignored."
+            )
+            files_to_process = files_to_process[:BETA_LIMIT]
+        batch = {"keys": [_file_key(f) for f in files_to_process],
+                 "done": [], "results": [], "wb_bytes": None}
+        st.session_state["batch"] = batch
 
     if is_unlimited:
         st.info(
@@ -1406,7 +1453,10 @@ if run:
     with open(TMPL_FILE, "rb") as f:
         tmpl_bytes = f.read()
 
-    wb = load_workbook(io.BytesIO(tmpl_bytes))
+    if resume and batch.get("wb_bytes"):
+        wb = load_workbook(io.BytesIO(batch["wb_bytes"]))  # continue the same report
+    else:
+        wb = load_workbook(io.BytesIO(tmpl_bytes))
     if "SDS Analysis" in wb.sheetnames:
         apply_cf(wb["SDS Analysis"])
 
@@ -1415,17 +1465,20 @@ if run:
     # Partial report: refreshed after each SDS so work is never lost if the
     # session stops during a long batch. Only shown for batches of 2+ SDS.
     partial_slot = st.empty()
-    total_files = len(pdf_uploads)
+    total_files = len(batch["keys"])
+    already_done = len(batch["done"])
 
     for idx, pdf_file in enumerate(pdf_uploads):
-        st.subheader(f"📄 {pdf_file.name}  ({idx+1}/{len(pdf_uploads)})")
+        results_before = len(results)
+        st.subheader(f"📄 {pdf_file.name}  ({already_done + idx + 1}/{total_files})")
         prog = st.progress(0)
         msg  = st.empty()
 
         try:
             msg.info("📖 Extracting PDF text…")
             prog.progress(10)
-            pdf_bytes = pdf_file.read()
+            # getvalue() always returns the whole file, even if it was read before.
+            pdf_bytes = pdf_file.getvalue() if hasattr(pdf_file, "getvalue") else pdf_file.read()
             doc   = fitz.open(stream=pdf_bytes, filetype="pdf")
             pages = [f"--- PAGE {i+1} ---\n{p.get_text()}" for i,p in enumerate(doc)]
             doc.close()
@@ -1518,8 +1571,9 @@ if run:
                 if getattr(block, "type", None) == "text"
                 and getattr(block, "text", None)
             ).strip()
-            if not raw:
-                raise RuntimeError("Anthropic response contained no text block.")
+            stop_reasons = [str(getattr(response, "stop_reason", "unknown"))]
+            # An empty response (e.g. output budget used up) is retried below
+            # instead of failing the SDS immediately.
             prog.progress(80)
 
             msg.info("📋 Parsing JSON response…")
@@ -1529,7 +1583,7 @@ if run:
             # explanation instead of returning the application JSON. Retry once with
             # an explicit JSON-only instruction before marking the SDS as failed.
             if not data:
-                msg.info("🔁 Retrying structured JSON response…")
+                msg.info("🔁 Empty or invalid AI response, retrying…")
                 retry_msg = (
                     user_msg
                     + "\n\nURGENT RETRY: The previous response did not contain the required JSON. "
@@ -1555,10 +1609,14 @@ if run:
                     if getattr(block, "type", None) == "text"
                     and getattr(block, "text", None)
                 ).strip()
+                stop_reasons.append(str(getattr(retry_response, "stop_reason", "unknown")))
                 data = extract_json_response(raw)
 
             if not data:
-                error_reason = "JSON non trouvé dans la réponse de l'IA · JSON not found in AI response"
+                error_reason = (
+                    "JSON non trouvé dans la réponse de l'IA · JSON not found in AI response "
+                    f"(stop_reason: {', '.join(stop_reasons)})"
+                )
                 st.warning(f"⚠️ {error_reason}")
                 with st.expander("Technical details: raw AI response", expanded=False):
                     st.text_area("Raw AI response", raw, height=300)
@@ -1643,12 +1701,20 @@ if run:
             with st.expander("Technical details"):
                 st.code(traceback.format_exc())
         finally:
-            # Refresh the partial report after every SDS except the last one,
-            # which is immediately followed by the final report.
+            # Save progress after every SDS (used by "Resume analysis") and
+            # refresh the partial report, except after the last SDS.
             done = len(results)
-            if results and total_files > 1 and idx < total_files - 1:
+            is_last = idx == len(pdf_uploads) - 1
+            if len(results) > results_before:
                 try:
-                    partial_bytes = build_excel_bytes(wb, DB_FILE)
+                    batch["wb_bytes"] = build_excel_bytes(wb, DB_FILE)
+                    batch["results"] = list(results)
+                    batch["done"].append(_file_key(pdf_file))
+                except Exception as save_exc:
+                    st.warning(f"⚠️ Progress could not be saved: {save_exc}")
+            if results and total_files > 1 and not is_last and batch.get("wb_bytes"):
+                try:
+                    partial_bytes = batch["wb_bytes"]
                     partial_name = report_file_name(
                         config.get("client_name", ""), done, total_files
                     )
@@ -1677,6 +1743,8 @@ if run:
     # ── 6. Results summary ────────────────────────────────────────────────────
     if results:
         partial_slot.empty()  # The final report replaces the partial one.
+        if all(k in batch["done"] for k in batch["keys"]):
+            st.session_state.pop("batch", None)  # Batch complete: nothing to resume.
         # Record the SDS count and statuses in the trial's Notion row
         # (cumulative over all analyses of this session).
         st.session_state.setdefault("sds_log", []).extend(results)
@@ -1737,12 +1805,12 @@ if run:
                         st.warning(message)
 
 # Open the popup once, right after a completed analysis.
-if (run and results and excel_bytes and show_completion_popup is not None
+if ((run or resume) and results and excel_bytes and show_completion_popup is not None
         and not st.session_state.get("feedback_given", False)):
     show_completion_popup(excel_bytes, fname, len(results), client_email, client_name)
 
 # Re-render the completed report after download or feedback form reruns.
-if not run and st.session_state.get("last_results") and st.session_state.get("last_excel_bytes"):
+if not (run or resume) and st.session_state.get("last_results") and st.session_state.get("last_excel_bytes"):
     results = st.session_state["last_results"]
     excel_bytes = st.session_state["last_excel_bytes"]
     fname = st.session_state["last_excel_name"]
