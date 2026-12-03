@@ -11,7 +11,7 @@ from openpyxl.formatting.rule import FormulaRule
 from openpyxl.drawing.image import Image as XLImage
 import pandas as pd
 from PIL import Image as PILImage
-import json, io, datetime, re, os, traceback, base64
+import json, io, datetime, re, os, traceback, base64, time
 
 # ─── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(page_title="SDS Biocompatibility Screener", page_icon="🔬",
@@ -360,6 +360,30 @@ def compute_alert_level(data):
     return "NONE"
 
 
+def next_analysis_row(wb):
+    """Return the next free row in the consolidated SDS Analysis sheet."""
+    ws = wb["SDS Analysis"]
+    row = 5
+    while ws.cell(row=row, column=1).value is not None:
+        row += 1
+    return row
+
+
+def error_data_for_file(pdf_file, reason):
+    """Build a complete placeholder row so failed SDS files remain in Excel."""
+    data = {field: "" for field in SDS_JSON_FIELDS}
+    message = f"⚠️ ERROR: {str(reason)[:500]}"
+    data.update({
+        "sds_id": "—",
+        "product_name": pdf_file.name,
+        "supplier": "—",
+        "sds_date": "—",
+        "alert_justification": message,
+        "_forced_alert_level": "ERROR",
+    })
+    return data
+
+
 def copy_row_format(ws, source_row, target_row):
     """Repeat the first data-row formatting on subsequent table rows."""
     from copy import copy
@@ -507,6 +531,7 @@ def apply_cf(ws):
     ws.conditional_formatting.add("AB5:AB9999", fr('$AB5="MINOR"',      "F57C00", True,  False, "FFFFFF"))
     ws.conditional_formatting.add("AB5:AB9999", fr('$AB5="NONE"',       "2E7D32", False, False, "FFFFFF"))
     ws.conditional_formatting.add("AB5:AB9999", fr('$AB5="NOT AN SDS"', "808080", False, False, "FFFFFF"))
+    ws.conditional_formatting.add("AB5:AB9999", fr('$AB5="ERROR"',      "888888", True,  False, "FFFFFF"))
     ws.conditional_formatting.add("A5:AH9999",  fr('$AB5="CRITICAL"', "FFE6E6"))
     ws.conditional_formatting.add("A5:AH9999",  fr('$AB5="MAJOR"',    "FFE5E5"))
     ws.conditional_formatting.add("A5:AH9999",  fr('$AB5="MINOR"',    "FFF3E0"))
@@ -542,7 +567,7 @@ def write_row(wb, data, row):
     ab = ws.cell(row=row, column=cidx("AB"))
     # Write the calculated value directly, rather than relying on Excel
     # recalculation or on the user's Excel language settings.
-    alert_level = compute_alert_level(data)
+    alert_level = data.get("_forced_alert_level") or compute_alert_level(data)
     ab.value = alert_level
     alert_style = {
         "CRITICAL": ("FF0000", "FFFFFF"),
@@ -550,6 +575,7 @@ def write_row(wb, data, row):
         "MINOR": ("F57C00", "FFFFFF"),
         "NONE": ("2E7D32", "FFFFFF"),
         "NOT AN SDS": ("808080", "FFFFFF"),
+        "ERROR":      ("888888", "FFFFFF"),
     }.get(alert_level)
     if alert_style:
         fill_hex, font_hex = alert_style
@@ -566,7 +592,8 @@ def write_row(wb, data, row):
     af.number_format = DATE_FMT
 
     ws.cell(row=row, column=cidx("AG"), value="AI - SDS Screening agent only")
-    ws.cell(row=row, column=cidx("AH"), value="Draft")
+    ws.cell(row=row, column=cidx("AH"),
+            value="Error" if alert_level == "ERROR" else "Draft")
 
 
 def extend_dashboard(wb, analysis_row, dashboard_row):
@@ -616,6 +643,37 @@ def update_project_tab(wb, db_path):
         output_row += 1
         if output_row > 24:
             break
+
+
+def build_excel_bytes(wb, db_path):
+    """Apply the report finishing steps and return the workbook as bytes.
+
+    These steps are idempotent, so they can be applied after each SDS for
+    partial reports and again at the end for the final report.
+    """
+    update_project_tab(wb, db_path)
+    enforce_report_formatting(wb)
+    apply_table_font_and_alignment(wb)
+    add_report_logos(wb)
+    if "Project" in wb.sheetnames:
+        wb.active = wb.sheetnames.index("Project")
+    try:
+        wb.calculation.fullCalcOnLoad = True
+        wb.calculation.forceFullCalc = True
+        wb.calculation.calcMode = "auto"
+    except Exception:
+        pass
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def report_file_name(client_name, partial_done=None, partial_total=None):
+    base = (f"SDS_Analysis_{(client_name or '').replace(' ', '_')}"
+            f"_{datetime.date.today().strftime('%Y%m%d')}")
+    if partial_done is not None:
+        base += f"_PARTIAL_{partial_done}of{partial_total}"
+    return base + ".xlsx"
 
 
 # ─── Prompt builder ───────────────────────────────────────────────────────────
@@ -704,7 +762,8 @@ def _notion_register(first_name: str, last_name: str, company: str, email: str):
     if not token or not db_id:
         return True, None
     admin = st.secrets.get("ADMIN_EMAIL", "elodie.saudrais@aconis.fr")
-    role  = "Admin" if email.strip().lower() == admin.strip().lower() else "Beta tester"
+    unlimited_emails = {admin.strip().casefold(), "elodie.saudrais@aconis.fr"}
+    role  = "Admin" if email.strip().casefold() in unlimited_emails else "Beta tester"
     payload = {
         "parent": {"database_id": db_id},
         "properties": {
@@ -851,6 +910,163 @@ def _notion_submit_feedback(email: str, company: str, rating: int, comments: str
         return False, "Feedback could not be saved in Notion. Please try again later."
     except Exception:
         return False, "Feedback could not be saved in Notion. The analysis and Excel download remain available."
+
+ALERT_SEVERITY = ["CRITICAL", "MAJOR", "MINOR", "ERROR", "NONE"]
+
+
+def _notion_update_analysis_stats(email: str, sds_log: list):
+    """Write the SDS count and per-SDS status into this trial's Notion row.
+
+    Called at the end of each analysis, whether or not feedback is given.
+    Values are cumulative for the session. Never interrupts the app.
+    """
+    import requests as _req
+    from datetime import datetime, timezone
+
+    token = st.secrets.get("NOTION_TOKEN", "")
+    db_id = st.secrets.get("NOTION_FEEDBACK_DB_ID", "") or st.secrets.get("NOTION_DB_ID", "")
+    if not token or not db_id or not sds_log:
+        return False
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+        "Notion-Version": "2022-06-28",
+    }
+    try:
+        schema = _req.get(f"https://api.notion.com/v1/databases/{db_id}",
+                          headers=headers, timeout=10)
+        if schema.status_code != 200:
+            return False
+        properties = schema.json().get("properties", {})
+
+        page_id = st.session_state.get("notion_page_id", "")
+        if not page_id and email:
+            q = _req.post(
+                f"https://api.notion.com/v1/databases/{db_id}/query",
+                headers=headers, timeout=10,
+                json={"filter": {"property": "Email", "email": {"equals": email}},
+                      "sorts": [{"timestamp": "created_time", "direction": "descending"}],
+                      "page_size": 1},
+            )
+            if q.status_code == 200 and q.json().get("results"):
+                page_id = q.json()["results"][0].get("id", "")
+                st.session_state["notion_page_id"] = page_id
+        if not page_id:
+            return False
+
+        levels = [str(r.get("alert_level", "")) for r in sds_log]
+        counts = {lvl: levels.count(lvl) for lvl in ALERT_SEVERITY}
+        highest = next((lvl for lvl in ALERT_SEVERITY if counts[lvl]), None)
+
+        lines = []
+        for i, r in enumerate(sds_log, 1):
+            label = str(r.get("product") or "—")
+            supplier = str(r.get("supplier") or "").strip()
+            if supplier and supplier != "—":
+                label += f" ({supplier})"
+            lvl = str(r.get("alert_level", ""))
+            line = f"{i}. {label} — {lvl}"
+            justification = str(r.get("alert_justification", ""))
+            if lvl == "ERROR":
+                line += ": " + justification.replace("\n", " ")[:300]
+            elif "TRUNCATED SDS" in justification:
+                line += " [text truncated]"
+            lines.append(line)
+        details = "\n".join(lines)
+        # Notion: max 2000 characters per text block, max 100 blocks.
+        chunks = [details[i:i + 2000] for i in range(0, len(details), 2000)][:100]
+
+        values = {
+            "SDS analysed": ("number", len(sds_log)),
+            "Critical": ("number", counts["CRITICAL"]),
+            "Major": ("number", counts["MAJOR"]),
+            "Minor": ("number", counts["MINOR"]),
+            "No alert": ("number", counts["NONE"]),
+            "Errors": ("number", counts["ERROR"]),
+            "Highest alert": ("select", highest),
+            "SDS details": ("rich_text", chunks),
+            "Last analysis at": ("date", datetime.now(timezone.utc).isoformat()),
+        }
+        payload = {}
+        for name, (kind, value) in values.items():
+            if properties.get(name, {}).get("type") != kind:
+                continue  # Property missing or of another type: skip it.
+            if kind == "number":
+                payload[name] = {"number": value}
+            elif kind == "select":
+                payload[name] = {"select": {"name": value} if value else None}
+            elif kind == "rich_text":
+                payload[name] = {"rich_text": [
+                    {"type": "text", "text": {"content": c}} for c in value
+                ]}
+            elif kind == "date":
+                payload[name] = {"date": {"start": value}}
+        if not payload:
+            return False
+        r = _req.patch(f"https://api.notion.com/v1/pages/{page_id}",
+                       headers=headers, json={"properties": payload}, timeout=10)
+        return r.status_code in (200, 201)
+    except Exception:
+        return False
+
+
+# ── End-of-analysis popup: final report + feedback request ───────────────────
+_dialog_decorator = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+
+
+def _render_completion_popup(excel_bytes, fname, n_sds, email, company):
+    st.markdown(
+        f"### ✅ Your report is ready\n"
+        f"The analysis of **{n_sds} SDS** is complete. "
+        "You can download the final Excel report below."
+    )
+    st.download_button(
+        label=f"📥 Download {fname}",
+        data=excel_bytes,
+        file_name=fname,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        use_container_width=True,
+        on_click="ignore",
+        key="popup_download",
+    )
+    st.divider()
+    st.markdown(
+        "**Your opinion matters 🙏**  \n"
+        "I would be very grateful if you could take one minute to share your feedback. "
+        "It directly helps improve the SDS Screener."
+    )
+    st.caption("Please do not include confidential client information or confidential SDS content.")
+    with st.form("popup_feedback_form", clear_on_submit=False):
+        rating = st.selectbox(
+            "Rating *", [1, 2, 3, 4, 5], index=None,
+            placeholder="Select a rating",
+            format_func=lambda value: "★" * value + "☆" * (5 - value),
+        )
+        comments = st.text_area("Comments or suggestions", max_chars=2000)
+        submitted = st.form_submit_button("Submit feedback", type="primary",
+                                          use_container_width=True)
+    if submitted:
+        if rating is None:
+            st.error("Please select a rating before submitting your feedback.")
+        else:
+            ok, message = _notion_submit_feedback(email, company, int(rating), comments)
+            if ok:
+                st.session_state["feedback_given"] = True
+                st.success("Thank you very much for your feedback!")
+            else:
+                st.warning(message)
+    if st.button("Close", use_container_width=True, key="popup_close"):
+        st.rerun()
+
+
+if _dialog_decorator is not None:
+    show_completion_popup = _dialog_decorator("Analysis complete", width="large")(
+        _render_completion_popup
+    )
+else:  # Older Streamlit without dialogs: the page sections remain available.
+    show_completion_popup = None
+
 
 def _show_registration_gate():
     st.markdown(
@@ -1007,6 +1223,35 @@ with st.sidebar:
 api_key     = st.secrets.get("ANTHROPIC_API_KEY","")
 ADMIN_EMAIL = st.secrets.get("ADMIN_EMAIL","elodie.saudrais@aconis.fr")
 BETA_LIMIT  = 5
+MAX_SDS_CHARS = 60000  # Maximum SDS text length sent to the AI
+
+# Élodie Saudrais keeps unlimited batch access even if ADMIN_EMAIL is changed
+# in the deployment secrets. Every uploaded SDS is still analyzed sequentially.
+UNLIMITED_EMAILS = {
+    ADMIN_EMAIL.strip().casefold(),
+    "elodie.saudrais@aconis.fr",
+}
+
+
+def has_unlimited_batch_access(email: str) -> bool:
+    return email.strip().casefold() in UNLIMITED_EMAILS
+
+
+def call_anthropic_with_retry(client_api, **kwargs):
+    """Call Anthropic sequentially, retrying transient rate limits before failing."""
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return client_api.messages.create(**kwargs)
+        except anthropic.RateLimitError:
+            if attempt == max_attempts:
+                raise
+            wait_seconds = 30 * attempt
+            st.warning(
+                f"⚠️ Anthropic rate limit reached. Waiting {wait_seconds} seconds "
+                f"before retry {attempt + 1}/{max_attempts}…"
+            )
+            time.sleep(wait_seconds)
 
 # ─── Registration gate ─────────────────────────────────────────────────────────
 if not st.session_state.get("registered", False):
@@ -1093,7 +1338,10 @@ st.markdown(
     "<h2 style=\'color:#007AFF;font-weight:700;margin:24px 0 4px 0;\'>1 — SDS Upload</h2>",
     unsafe_allow_html=True,
 )
-st.caption("Max 5 files per session (beta)")
+if has_unlimited_batch_access(client_email):
+    st.caption("Unlimited SDS for this account. Files are analyzed one by one and consolidated into a single Excel report.")
+else:
+    st.caption(f"Beta version: maximum {BETA_LIMIT} files per session.")
 pdf_uploads = st.file_uploader(
     "Upload one or more SDS files (PDF)",
     type=["pdf"], accept_multiple_files=True)
@@ -1118,17 +1366,24 @@ results = []
 excel_bytes = None
 fname = None
 if run:
-    # ── Beta limit check ─────────────────────────────────────────────────────
-    is_admin     = client_email.strip().lower() == ADMIN_EMAIL.strip().lower()
-    max_files    = None if is_admin else BETA_LIMIT
-    if not is_admin and len(pdf_uploads) > BETA_LIMIT:
+    # ── Batch access and sequential processing ───────────────────────────────
+    # Streamlit provides the complete uploaded list. The loop below processes
+    # exactly one PDF at a time and writes every outcome into the same workbook.
+    is_unlimited = has_unlimited_batch_access(client_email)
+    files_to_process = list(pdf_uploads or [])
+    if not is_unlimited and len(files_to_process) > BETA_LIMIT:
         st.warning(
             f"⚠️ Beta version: analysis limited to **{BETA_LIMIT} SDS per session**. "
-            f"{len(pdf_uploads) - BETA_LIMIT} additional file(s) ignored. "
-            
-            
+            f"{len(files_to_process) - BETA_LIMIT} additional file(s) ignored."
         )
-        pdf_uploads = pdf_uploads[:BETA_LIMIT]
+        files_to_process = files_to_process[:BETA_LIMIT]
+
+    if is_unlimited:
+        st.info(
+            f"{len(files_to_process)} SDS will be analyzed sequentially. "
+            "Please keep this page open until the single consolidated Excel report is ready."
+        )
+    pdf_uploads = files_to_process
 
     missing_files = [(p,n) for p,n in [
         (PROMPT_FILE,"agent_prompt_generic.txt"),
@@ -1157,6 +1412,11 @@ if run:
 
     client_api = anthropic.Anthropic(api_key=api_key)
 
+    # Partial report: refreshed after each SDS so work is never lost if the
+    # session stops during a long batch. Only shown for batches of 2+ SDS.
+    partial_slot = st.empty()
+    total_files = len(pdf_uploads)
+
     for idx, pdf_file in enumerate(pdf_uploads):
         st.subheader(f"📄 {pdf_file.name}  ({idx+1}/{len(pdf_uploads)})")
         prog = st.progress(0)
@@ -1173,6 +1433,18 @@ if run:
 
             if len(pdf_text.strip()) < 200:
                 st.warning("⚠️ Very short text — PDF may be image-based (scanned).")
+
+            # Warn when the SDS text exceeds the amount sent to the AI.
+            is_truncated = len(pdf_text) > MAX_SDS_CHARS
+            truncation_warning = ""
+            if is_truncated:
+                truncation_warning = (
+                    f"⚠️ TRUNCATED SDS: the extracted text contains {len(pdf_text):,} characters; "
+                    f"only the first {MAX_SDS_CHARS:,} were analysed by the AI. "
+                    "The end of the document (e.g. Sections 11, 15 and 16) may not have been "
+                    "assessed. TO VERIFY manually."
+                )
+                st.warning(truncation_warning)
 
             sds_format = detect_sds_format(pdf_text)
             fmt_label  = "16-section GHS" if sds_format == "16-section" else "Old MSDS format (8 sections)"
@@ -1211,14 +1483,21 @@ if run:
                 "and verified on 4 May 2026. Some source update dates may be older; do not "
                 "treat an older date as a missing database.\n"
                 f"{db_metadata}\n\n"
-                f"=== SDS TEXT ===\n{pdf_text[:60000]}\n\n"
+                + (
+                    f"NOTE: The SDS text below was truncated to the first {MAX_SDS_CHARS:,} "
+                    f"of {len(pdf_text):,} characters. Do not conclude that a section or "
+                    "data point is absent from the SDS if it may be in the missing part; "
+                    "state that it could not be assessed because the text was truncated.\n"
+                    if is_truncated else ""
+                )
+                + f"=== SDS TEXT ===\n{pdf_text[:MAX_SDS_CHARS]}\n\n"
                 f"=== PRE-COMPUTED DATABASE LOOKUP RESULTS ===\n{lookup_report}\n\n"
                 "Use the database results above as authoritative sources. "
                 "Return ONLY the required JSON object, with no Step 0A, no report, "
                 "no Markdown, and no commentary before or after it."
             )
 
-            response = client_api.messages.create(
+            response = call_anthropic_with_retry(
                 model="claude-sonnet-5-5",
                 max_tokens=16000,
                 system=system_prompt,
@@ -1256,7 +1535,7 @@ if run:
                     "Return only one valid JSON object using exactly the required keys. "
                     "Do not output Step 0A, a database freshness report, Markdown, or commentary."
                 )
-                retry_response = client_api.messages.create(
+                retry_response = call_anthropic_with_retry(
                     model="claude-sonnet-5-5",
                     max_tokens=16000,
                     system=system_prompt,
@@ -1281,6 +1560,10 @@ if run:
                 st.warning(f"⚠️ {error_reason}")
                 with st.expander("Technical details: raw AI response", expanded=False):
                     st.text_area("Raw AI response", raw, height=300)
+                error_data = error_data_for_file(pdf_file, error_reason)
+                next_row = next_analysis_row(wb)
+                write_row(wb, error_data, next_row)
+                extend_dashboard(wb, next_row, next_row - 1)
                 results.append({
                     "sds_id": "—", "product": pdf_file.name, "supplier": "—",
                     "sds_date": "—", "alert_level": "ERROR",
@@ -1290,10 +1573,12 @@ if run:
                 prog.progress(100); msg.empty()
                 continue
 
-            ws_sds   = wb["SDS Analysis"]
-            next_row = 5
-            while ws_sds.cell(row=next_row, column=1).value is not None:
-                next_row += 1
+            if is_truncated:
+                data["alert_justification"] = (
+                    truncation_warning + "\n\n" + str(data.get("alert_justification", ""))
+                )
+
+            next_row = next_analysis_row(wb)
             dashboard_row = next_row - 1
 
             msg.info("📝 Writing to Excel…")
@@ -1321,10 +1606,32 @@ if run:
         except anthropic.AuthenticationError:
             st.error("❌ Invalid API key."); break
         except anthropic.RateLimitError:
-            st.error("❌ Rate limit reached — wait 30 s."); break
+            error_reason = "Anthropic rate limit persisted after retries"
+            st.error(f"❌ {error_reason} for {pdf_file.name}.")
+            error_data = error_data_for_file(pdf_file, error_reason)
+            try:
+                next_row = next_analysis_row(wb)
+                write_row(wb, error_data, next_row)
+                extend_dashboard(wb, next_row, next_row - 1)
+            except Exception as write_exc:
+                st.warning(f"⚠️ Could not write the rate-limit row to Excel: {write_exc}")
+            results.append({
+                "sds_id": "—", "product": pdf_file.name, "supplier": "—",
+                "sds_date": "—", "alert_level": "ERROR",
+                "alert_justification": f"⚠️ {error_reason}",
+                "tox_comment": "", "status": "Error", "format": "—",
+            })
+            continue
         except Exception as exc:
             error_reason = str(exc)
             st.error(f"❌ Error: {exc}")
+            error_data = error_data_for_file(pdf_file, error_reason)
+            try:
+                next_row = next_analysis_row(wb)
+                write_row(wb, error_data, next_row)
+                extend_dashboard(wb, next_row, next_row - 1)
+            except Exception as write_exc:
+                st.warning(f"⚠️ Could not write the error row to Excel: {write_exc}")
             results.append({
                 "sds_id":"—","product":pdf_file.name,"supplier":"—","sds_date":"—",
                 "alert_level":"ERROR",
@@ -1333,25 +1640,47 @@ if run:
             })
             with st.expander("Technical details"):
                 st.code(traceback.format_exc())
+        finally:
+            # Refresh the partial report after every SDS except the last one,
+            # which is immediately followed by the final report.
+            done = len(results)
+            if results and total_files > 1 and idx < total_files - 1:
+                try:
+                    partial_bytes = build_excel_bytes(wb, DB_FILE)
+                    partial_name = report_file_name(
+                        config.get("client_name", ""), done, total_files
+                    )
+                    # Keep the partial report in the session: if the run is
+                    # interrupted by a rerun, it is displayed again below.
+                    st.session_state["last_results"] = list(results)
+                    st.session_state["last_excel_bytes"] = partial_bytes
+                    st.session_state["last_excel_name"] = partial_name
+                    with partial_slot.container():
+                        st.info(
+                            f"💾 Partial report available: {done}/{total_files} SDS processed. "
+                            "Downloading it does not interrupt the analysis."
+                        )
+                        st.download_button(
+                            label=f"📥 Download partial report ({done}/{total_files} SDS)",
+                            data=partial_bytes,
+                            file_name=partial_name,
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            on_click="ignore",
+                            key=f"partial_download_{done}",
+                        )
+                except Exception as partial_exc:
+                    st.warning(f"⚠️ Partial report could not be generated: {partial_exc}")
 
     # ── 6. Results summary ────────────────────────────────────────────────────
     if results:
-        update_project_tab(wb, DB_FILE)
-        enforce_report_formatting(wb)
-        apply_table_font_and_alignment(wb)
-        add_report_logos(wb)
-        if "Project" in wb.sheetnames:
-            wb.active = wb.sheetnames.index("Project")
-        try:
-            wb.calculation.fullCalcOnLoad = True
-            wb.calculation.forceFullCalc = True
-            wb.calculation.calcMode = "auto"
-        except Exception:
-            pass
-        buf = io.BytesIO(); wb.save(buf); buf.seek(0)
-        excel_bytes = buf.getvalue()
-        fname = (f"SDS_Analysis_{config.get('client_name','').replace(' ','_')}"
-                 f"_{datetime.date.today().strftime('%Y%m%d')}.xlsx")
+        partial_slot.empty()  # The final report replaces the partial one.
+        # Record the SDS count and statuses in the trial's Notion row
+        # (cumulative over all analyses of this session).
+        st.session_state.setdefault("sds_log", []).extend(results)
+        _notion_update_analysis_stats(client_email, st.session_state["sds_log"])
+        excel_bytes = build_excel_bytes(wb, DB_FILE)
+        fname = report_file_name(config.get("client_name", ""))
         st.session_state["last_results"] = results
         st.session_state["last_excel_bytes"] = excel_bytes
         st.session_state["last_excel_name"] = fname
@@ -1400,9 +1729,15 @@ if run:
                         client_email, client_name, int(rating), comments
                     )
                     if ok:
+                        st.session_state["feedback_given"] = True
                         st.success("Thank you for your feedback.")
                     else:
                         st.warning(message)
+
+# Open the popup once, right after a completed analysis.
+if (run and results and excel_bytes and show_completion_popup is not None
+        and not st.session_state.get("feedback_given", False)):
+    show_completion_popup(excel_bytes, fname, len(results), client_email, client_name)
 
 # Re-render the completed report after download or feedback form reruns.
 if not run and st.session_state.get("last_results") and st.session_state.get("last_excel_bytes"):
@@ -1448,6 +1783,7 @@ if not run and st.session_state.get("last_results") and st.session_state.get("la
                     client_email, client_name, int(rating), comments
                 )
                 if ok:
+                    st.session_state["feedback_given"] = True
                     st.success("Thank you for your feedback.")
                 else:
                     st.warning(message)
