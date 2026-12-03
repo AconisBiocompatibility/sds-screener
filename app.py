@@ -917,7 +917,7 @@ def _notion_submit_feedback(email: str, company: str, rating: int, comments: str
     except Exception:
         return False, "Feedback could not be saved in Notion. The analysis and Excel download remain available."
 
-ALERT_SEVERITY = ["CRITICAL", "MAJOR", "MINOR", "ERROR", "NONE"]
+ALERT_SEVERITY = ["CRITICAL", "MAJOR", "MINOR", "ERROR", "NOT AN SDS", "NONE"]
 
 
 def _notion_update_analysis_stats(email: str, sds_log: list):
@@ -989,6 +989,7 @@ def _notion_update_analysis_stats(email: str, sds_log: list):
             "Minor": ("number", counts["MINOR"]),
             "No alert": ("number", counts["NONE"]),
             "Errors": ("number", counts["ERROR"]),
+            "Not an SDS": ("number", counts["NOT AN SDS"]),
             "Highest alert": ("select", highest),
             "SDS details": ("rich_text", chunks),
             "Last analysis at": ("date", datetime.now(timezone.utc).isoformat()),
@@ -1229,7 +1230,11 @@ with st.sidebar:
 api_key     = st.secrets.get("ANTHROPIC_API_KEY","")
 ADMIN_EMAIL = st.secrets.get("ADMIN_EMAIL","elodie.saudrais@aconis.fr")
 BETA_LIMIT  = 5
-MAX_SDS_CHARS = 60000  # Maximum SDS text length sent to the AI
+MAX_SDS_CHARS = 100000  # Maximum SDS text length sent to the AI
+# Maximum length of the AI answer. 16,000 was too low for long SDS with many
+# components (stop_reason "max_tokens"). Only tokens actually used are billed.
+MAX_OUTPUT_TOKENS = 64000
+CLAUDE_MODEL = "claude-sonnet-5-5"  # Single place to change the AI model
 
 # Élodie Saudrais keeps unlimited batch access even if ADMIN_EMAIL is changed
 # in the deployment secrets. Every uploaded SDS is still analyzed sequentially.
@@ -1243,12 +1248,118 @@ def has_unlimited_batch_access(email: str) -> bool:
     return email.strip().casefold() in UNLIMITED_EMAILS
 
 
+# ── Quick "is this an SDS?" check ────────────────────────────────────────────
+# Avoids paying for a full 17-endpoint analysis on documents that are not SDS
+# (technical data sheets, product data sheets, certificates...).
+# Step 1 (free, local): count the standard SDS section titles (EN/FR/DE/ES/IT).
+#   A document with SDS_MIN_TOPICS or more is clearly an SDS: full analysis.
+# Step 2 (cheap AI call, first pages only): only for documents with fewer
+#   standard titles (e.g. old 8-section MSDS or non-SDS documents).
+#   The full analysis is skipped ONLY if the AI explicitly answers "not an SDS".
+SDS_MIN_TOPICS = 6
+TRIAGE_CHARS = 8000
+SDS_TOPICS = [
+    r"identification of the substance|identification de la substance|bezeichnung des stoffs|identificaci[oó]n de la sustancia|identificazione della sostanza",
+    r"hazards? identification|identification des dangers|m[oö]gliche gefahren|gefahrenidentifizierung|identificaci[oó]n de (los )?peligros|identificazione dei pericoli",
+    r"composition ?/ ?information on ingredients|composition ?/ ?informations? sur les composants|zusammensetzung ?/ ?angaben zu bestandteilen|composici[oó]n ?/ ?informaci[oó]n sobre los componentes|composizione ?/ ?informazioni sugli ingredienti",
+    r"first[- ]aid measures|premiers secours|erste[- ]hilfe[- ]ma[sß]nahmen|primeros auxilios|primo soccorso",
+    r"fire[- ]?fighting measures|lutte contre l.incendie|brandbek[aä]mpfung|lucha contra incendios|misure antincendio",
+    r"accidental release measures|dispersion accidentelle|unbeabsichtigter freisetzung|vertido accidental|rilascio accidentale",
+    r"handling and storage|manipulation et stockage|handhabung und lagerung|manipulaci[oó]n y almacenamiento|manipolazione e immagazzinamento",
+    r"exposure controls|contr[oô]les? de l.exposition|begrenzung und [uü]berwachung der exposition|controles de exposici[oó]n|controllo dell.esposizione",
+    r"stability and reactivity|stabilit[eé] et r[eé]activit[eé]|stabilit[aä]t und reaktivit[aä]t|estabilidad y reactividad|stabilit[aà] e reattivit[aà]",
+    r"toxicological information|informations toxicologiques|toxikologische angaben|informaci[oó]n toxicol[oó]gica|informazioni tossicologiche",
+    r"ecological information|informations [eé]cologiques|umweltbezogene angaben|informaci[oó]n ecol[oó]gica|informazioni ecologiche",
+    r"disposal considerations|consid[eé]rations relatives [aà] l.[eé]limination|hinweise zur entsorgung|consideraciones relativas a la eliminaci[oó]n|considerazioni sullo smaltimento",
+]
+def sds_structure_score(text):
+    t = text.lower()
+    return sum(1 for p in SDS_TOPICS if re.search(p, t))
+
+
+TRIAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_sds": {"type": "boolean"},
+        "document_type": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+    "required": ["is_sds", "document_type", "reason"],
+    "additionalProperties": False,
+}
+
+
+def quick_sds_triage(client_api, pdf_text):
+    """Return {"is_sds", "document_type", "reason"} or None if undetermined."""
+    prompt = (
+        "Is the following document a Safety Data Sheet (SDS / MSDS / FDS / "
+        "Sicherheitsdatenblatt), in any language and any format, including old "
+        "8-section MSDS? A technical data sheet, product data sheet, certificate, "
+        "declaration of conformity or specification is NOT an SDS, even if it "
+        "mentions or refers to an SDS. If you are unsure, answer is_sds = true. "
+        "Keep document_type and reason short (one sentence each).\n\n"
+        "=== DOCUMENT (first pages) ===\n" + pdf_text[:TRIAGE_CHARS]
+    )
+    try:
+        resp = call_anthropic_with_retry(
+            client_api,
+            model=CLAUDE_MODEL,
+            max_tokens=2000,
+            messages=[{"role": "user", "content": prompt}],
+            output_config={"format": {"type": "json_schema", "schema": TRIAGE_SCHEMA}},
+        )
+        raw = "\n".join(
+            b.text for b in resp.content
+            if getattr(b, "type", None) == "text" and getattr(b, "text", None)
+        ).strip()
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        result = json.loads(match.group(0)) if match else None
+        if isinstance(result, dict) and isinstance(result.get("is_sds"), bool):
+            return result
+    except Exception:
+        pass
+    return None  # Undetermined: the full analysis will run.
+
+
+def not_an_sds_data(pdf_file, triage):
+    data = {field: "" for field in SDS_JSON_FIELDS}
+    doc_type = str(triage.get("document_type", "")).strip() or "Unknown document type"
+    reason = str(triage.get("reason", "")).strip()
+    data.update({
+        "sds_id": "N/A - not an SDS",
+        "product_name": pdf_file.name,
+        "supplier": "N/A - not an SDS",
+        "sds_date": "N/A - not an SDS",
+        "alert_justification": (
+            f"NOT AN SDS | Document type: {doc_type}. {reason} "
+            "| Full analysis not performed | Obtain compliant EU CLP SDS from supplier"
+        ),
+        "_forced_alert_level": "NOT AN SDS",
+    })
+    return data
+
+
+def _create_message(client_api, **kwargs):
+    """Get the complete AI answer using streaming.
+
+    Streaming is required by the Anthropic SDK for long answers (large
+    max_tokens); it returns exactly the same final message as create().
+    """
+    try:
+        with client_api.messages.stream(**kwargs) as stream:
+            return stream.get_final_message()
+    except TypeError:
+        # Older SDK whose stream() does not accept these parameters:
+        # fall back to a standard call with a long explicit timeout.
+        return client_api.messages.create(timeout=1200, **kwargs)
+
+
 def call_anthropic_with_retry(client_api, **kwargs):
     """Call Anthropic sequentially, retrying transient rate limits before failing."""
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         try:
-            return client_api.messages.create(**kwargs)
+            return _create_message(client_api, **kwargs)
         except anthropic.RateLimitError:
             if attempt == max_attempts:
                 raise
@@ -1499,6 +1610,28 @@ if run or resume:
                 )
                 st.warning(truncation_warning)
 
+            # Quick check: skip the full analysis for documents that are not SDS.
+            if sds_structure_score(pdf_text) < SDS_MIN_TOPICS:
+                msg.info("🔎 Checking whether this document is an SDS…")
+                prog.progress(15)
+                triage = quick_sds_triage(client_api, pdf_text)
+                if triage and triage.get("is_sds") is False:
+                    data = not_an_sds_data(pdf_file, triage)
+                    next_row = next_analysis_row(wb)
+                    write_row(wb, data, next_row)
+                    extend_dashboard(wb, next_row, next_row - 1)
+                    results.append({
+                        "sds_id": data["sds_id"], "product": pdf_file.name,
+                        "supplier": data["supplier"], "sds_date": data["sds_date"],
+                        "alert_level": "NOT AN SDS",
+                        "alert_justification": data["alert_justification"],
+                        "tox_comment": "", "status": "Draft", "format": "—",
+                    })
+                    prog.progress(100); msg.empty()
+                    st.info(f"⬜ **{pdf_file.name}**: not an SDS "
+                            f"({triage.get('document_type', '')}). Full analysis skipped.")
+                    continue
+
             sds_format = detect_sds_format(pdf_text)
             fmt_label  = "16-section GHS" if sds_format == "16-section" else "Old MSDS format (8 sections)"
 
@@ -1552,8 +1685,8 @@ if run or resume:
 
             response = call_anthropic_with_retry(
                 client_api,
-                model="claude-sonnet-5-5",
-                max_tokens=16000,
+                model=CLAUDE_MODEL,
+                max_tokens=MAX_OUTPUT_TOKENS,
                 system=system_prompt,
                 messages=[{"role":"user","content":user_msg}],
                 output_config={
@@ -1592,8 +1725,8 @@ if run or resume:
                 )
                 retry_response = call_anthropic_with_retry(
                     client_api,
-                    model="claude-sonnet-5-5",
-                    max_tokens=16000,
+                    model=CLAUDE_MODEL,
+                    max_tokens=MAX_OUTPUT_TOKENS,
                     system=system_prompt,
                     messages=[{"role": "user", "content": retry_msg}],
                     output_config={
